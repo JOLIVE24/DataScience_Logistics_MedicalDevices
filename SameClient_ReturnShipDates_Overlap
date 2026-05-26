@@ -1,0 +1,119 @@
+import pandas as pd
+from collections import Counter
+from typing import Tuple, List, Dict, Any
+
+"""
+    Find overlaps between SHIP_DATE and WAREHOUSE_RETURN_DATE per client where
+    0 <= (SHIP_DATE - WAREHOUSE_RETURN_DATE) <= delay (days).
+    
+    Parameters
+    - df: input DataFrame. Required columns: CUSTOMER, SHIP_DATE, WAREHOUSE_RETURN_DATE, ORTHOKIT_DESCRIPTION
+    - delay: integer number of days (non-negative)
+    
+    Returns
+    - final: DataFrame with columns ["Client", "Overlaps", "Full_Opportunity"]
+      where Overlaps = number of matching date-pairs with non-empty intersection,
+      Full_Opportunity = number of matches where the multiset of descriptions is identical.
+    - overlap_bookings: list of dicts, one per client that has overlaps. Each dict:
+        {
+          "client": client,
+          "pairs": [
+              {
+                "ship_date": ship_date,
+                "return_date": return_date,
+                "common_count": int,
+                "common_descriptions": [..],
+                "df_ship_common": pd.DataFrame,
+                "df_return_common": pd.DataFrame
+              },
+              ...
+          ]
+        }
+    """
+
+def overlaps(df: pd.DataFrame, delay: int) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
+    
+    # Data validation
+    required_cols = {"CUSTOMER", "SHIP_DATE", "WAREHOUSE_RETURN_DATE", "ORTHOKIT_DESCRIPTION"}
+    if not required_cols.issubset(df.columns):
+        missing = required_cols - set(df.columns)
+        raise ValueError(f"Input dataframe missing required columns: {missing}")
+    
+    if delay < 0:
+        raise ValueError("delay must be non-negative integer (days)")
+
+    # Ensure datetime
+    df = df.copy()
+    df["SHIP_DATE"] = pd.to_datetime(df["SHIP_DATE"])
+    df["WAREHOUSE_RETURN_DATE"] = pd.to_datetime(df["WAREHOUSE_RETURN_DATE"])
+
+    clients = df["CUSTOMER"].unique()
+    final_rows = []
+    overlap_bookings = []
+
+    for client in clients:
+        df_client = df[df["CUSTOMER"] == client]
+        if df_client.empty:
+            continue
+
+        # Group orthokit descriptions by date (lists)
+        ship_groups = df_client.groupby("SHIP_DATE")["ORTHOKIT_DESCRIPTION"].apply(list).to_dict()
+        return_groups = df_client.groupby("WAREHOUSE_RETURN_DATE")["ORTHOKIT_DESCRIPTION"].apply(list).to_dict()
+
+        # Also store the original sub-dataframes for extraction of common rows later
+        ship_dfs = {d: df_client[df_client["SHIP_DATE"] == d] for d in ship_groups}
+        return_dfs = {d: df_client[df_client["WAREHOUSE_RETURN_DATE"] == d] for d in return_groups}
+
+        matched_pairs = set()
+        booking_list = []
+        overlap_count = 0
+        full_opportunity_count = 0
+
+        # Iterate through all pairs of dates; skip already matched pairs
+        for ship_date, ship_list in ship_groups.items():
+            ship_set = set(ship_list)
+            ship_counter = Counter(ship_list)
+            for return_date, return_list in return_groups.items():
+                if (ship_date, return_date) in matched_pairs:
+                    continue
+                diff_days = (ship_date - return_date).days
+                if 0 <= diff_days <= int(delay):
+
+                    # compute multiset intersection
+                    return_set = set(return_list)
+                    common = list(ship_set & return_set)
+                    if common:
+                        # obtain df rows that correspond to the common descriptions
+                        df_common_ship = ship_dfs[ship_date][ship_dfs[ship_date]["ORTHOKIT_DESCRIPTION"].isin(common)].reset_index(drop=True)
+                        df_common_return = return_dfs[return_date][return_dfs[return_date]["ORTHOKIT_DESCRIPTION"].isin(common)].reset_index(drop=True)
+
+                        booking_list.append({
+                            "ship_date": ship_date,
+                            "return_date": return_date,
+                            "common_count": len(common),
+                            "common_descriptions": common,
+                            "df_ship_common": df_common_ship,
+                            "df_return_common": df_common_return,
+                        })
+                        overlap_count += 1
+
+                        # full opportunity = multisets are identical (same elements with same multiplicities)
+                        if ship_counter == Counter(return_list):
+                            full_opportunity_count += 1
+
+                        # mark this pair as matched to avoid duplicate handling later
+                        matched_pairs.add((ship_date, return_date))
+
+        if overlap_count > 0:
+            final_rows.append({
+                "Client": client,
+                "Overlaps": overlap_count,
+                "Full_Opportunity": full_opportunity_count
+            })
+            overlap_bookings.append({
+                "client": client,
+                "pairs": booking_list
+            })
+
+    final = pd.DataFrame(final_rows, columns=["Client", "Overlaps", "Full_Opportunity"])
+    return final.reset_index(drop=True), overlap_bookings
